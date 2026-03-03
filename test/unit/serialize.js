@@ -316,6 +316,67 @@ describe('serialize( obj )', function () {
             var re = /[<\/script><script>alert('xss')\/\/]/
             expect(serialize(re)).to.be.a('string').equal('new RegExp("[\\u003C\\\\\\u002Fscript\\u003E\\u003Cscript\\u003Ealert(\'xss\')\\\\\\u002F\\\\\\u002F]", "")');
         });
+
+        it('should sanitize RegExp.flags to prevent code injection', function () {
+            // Object that passes instanceof RegExp with attacker-controlled .flags
+            var fakeRegex = Object.create(RegExp.prototype);
+            Object.defineProperty(fakeRegex, 'source', { get: function () { return 'x'; } });
+            Object.defineProperty(fakeRegex, 'flags', {
+                get: function () { return '"+(global.__INJECTED_FLAGS="pwned")+"'; }
+            });
+            fakeRegex.toJSON = function () { return '@placeholder'; };
+            var output = serialize({ re: fakeRegex });
+            // Malicious flags must be stripped; only valid flag chars allowed
+            expect(output.includes('__INJECTED_FLAGS')).to.equal(false);
+            expect(output.includes('pwned')).to.equal(false);
+        });
+
+        it('should prevent RCE via RegExp.flags with require payload', function () {
+            var rceRegex = Object.create(RegExp.prototype);
+            Object.defineProperty(rceRegex, 'source', { get: function () { return 'x'; } });
+            Object.defineProperty(rceRegex, 'flags', {
+                get: function () { return 'gi"; require("child_process").execSync("id"); var x = "'; }
+            });
+            rceRegex.toJSON = function () { return '@rce'; };
+            var output = serialize({ re: rceRegex });
+            expect(output.includes('require')).to.equal(false);
+            expect(output.includes('child_process')).to.equal(false);
+        });
+
+        it('should strip invalid flag characters and keep only valid ones', function () {
+            var fakeRegex = Object.create(RegExp.prototype);
+            Object.defineProperty(fakeRegex, 'source', { get: function () { return 'test'; } });
+            Object.defineProperty(fakeRegex, 'flags', {
+                get: function () { return 'gi!@#$%^&*()+='; }
+            });
+            fakeRegex.toJSON = function () { return '@placeholder'; };
+            var output = serialize({ re: fakeRegex });
+            expect(output).to.include('new RegExp("test", "gi")');
+            expect(output.includes('!@#$%')).to.equal(false);
+        });
+
+        it('should handle empty flags after sanitization', function () {
+            var fakeRegex = Object.create(RegExp.prototype);
+            Object.defineProperty(fakeRegex, 'source', { get: function () { return 'pattern'; } });
+            Object.defineProperty(fakeRegex, 'flags', {
+                get: function () { return '!@#$%^&*()'; }
+            });
+            fakeRegex.toJSON = function () { return '@placeholder'; };
+            var output = serialize({ re: fakeRegex });
+            expect(output).to.include('new RegExp("pattern", "")');
+        });
+
+        it('should allow all valid RegExp flag combinations', function () {
+            var fakeRegex = Object.create(RegExp.prototype);
+            Object.defineProperty(fakeRegex, 'source', { get: function () { return 'test'; } });
+            Object.defineProperty(fakeRegex, 'flags', {
+                get: function () { return 'gimsuvyd'; }
+            });
+            fakeRegex.toJSON = function () { return '@placeholder'; };
+            var output = serialize({ re: fakeRegex });
+            expect(output).to.include('gimsuvyd');
+            expect(output.includes('!INVALID!')).to.equal(false);
+        });
     });
 
     describe('dates', function () {
@@ -341,6 +402,84 @@ describe('serialize( obj )', function () {
             var d = {foo: new Date('2016-04-28T22:02:17.156Z')};
             expect(serialize(d)).to.be.a('string').equal('{"foo":new Date("2016-04-28T22:02:17.156Z")}');
             expect(serialize({t: [d]})).to.be.a('string').equal('{"t":[{"foo":new Date("2016-04-28T22:02:17.156Z")}]}');
+        });
+
+        it('should reject invalid Date ISO string to prevent code injection', function () {
+            var fakeDate = Object.create(Date.prototype);
+            fakeDate.toISOString = function () { return '"+(global.__INJECTED_DATE="pwned")+"'; };
+            fakeDate.toJSON = function () { return '2024-01-01'; };
+            expect(function () {
+                serialize({ d: fakeDate });
+            }).to.throw(TypeError);
+            expect(global.__INJECTED_DATE).to.equal(undefined);
+        });
+
+        it('should reject Date with RCE payload in toISOString', function () {
+            var fakeDate = Object.create(Date.prototype);
+            fakeDate.toISOString = function () { return '2024-01-01T12:30:45.123Z"; require("fs").readFileSync("/etc/passwd"); var x = "'; };
+            fakeDate.toJSON = function () { return '2024-01-01'; };
+            expect(function () {
+                serialize({ d: fakeDate });
+            }).to.throw(TypeError);
+        });
+
+        it('should accept Date ISO string with valid numeric values', function () {
+            var d = new Date('2024-01-15T12:30:45.123Z');
+            var s = serialize(d);
+            expect(s).to.include('2024-01-15T12:30:45.123Z');
+        });
+
+        it('should reject Date ISO string with missing date part', function () {
+            var fakeDate = Object.create(Date.prototype);
+            fakeDate.toISOString = function () { return 'T12:30:45.123Z'; };
+            fakeDate.toJSON = function () { return '2024-01-01'; };
+            expect(function () {
+                serialize({ d: fakeDate });
+            }).to.throw(TypeError);
+        });
+
+        it('should reject Date ISO string with missing time part', function () {
+            var fakeDate = Object.create(Date.prototype);
+            fakeDate.toISOString = function () { return '2024-01-01'; };
+            fakeDate.toJSON = function () { return '2024-01-01'; };
+            expect(function () {
+                serialize({ d: fakeDate });
+            }).to.throw(TypeError);
+        });
+
+        it('should accept Date ISO string without milliseconds', function () {
+            var fakeDate = Object.create(Date.prototype);
+            fakeDate.toISOString = function () { return '2024-01-01T12:30:45Z'; };
+            fakeDate.toJSON = function () { return '2024-01-01'; };
+            var d = serialize({ d: fakeDate });
+            expect(d).to.include('2024-01-01T12:30:45Z');
+        });
+
+        it('should reject Date ISO string without Z timezone indicator', function () {
+            var fakeDate = Object.create(Date.prototype);
+            fakeDate.toISOString = function () { return '2024-01-01T12:30:45.123'; };
+            fakeDate.toJSON = function () { return '2024-01-01'; };
+            expect(function () {
+                serialize({ d: fakeDate });
+            }).to.throw(TypeError);
+        });
+
+        it('should reject Date ISO string with extra characters after Z', function () {
+            var fakeDate = Object.create(Date.prototype);
+            fakeDate.toISOString = function () { return '2024-01-01T12:30:45.123Z"; alert(1); "'; };
+            fakeDate.toJSON = function () { return '2024-01-01'; };
+            expect(function () {
+                serialize({ d: fakeDate });
+            }).to.throw(TypeError);
+        });
+
+        it('should allow Date strings in nested structures', function () {
+            var d = new Date('2024-03-15T10:20:30.456Z');
+            var nested = { arr: [d], obj: { date: d } };
+            var s = serialize(nested);
+            var matches = s.match(/new Date\("2024-03-15T10:20:30.456Z"\)/g);
+            expect(matches).to.not.be.null;
+            expect(matches.length).to.equal(2);
         });
     });
 
